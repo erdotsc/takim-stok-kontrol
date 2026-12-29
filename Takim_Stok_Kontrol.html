@@ -1791,20 +1791,104 @@ function hasNoUsableStock(toolId, qty) {
   }
 }
 
-function checkProgram() {
-  const tools = parseTools(document.getElementById('progInput').value);
-  const res = document.getElementById('progResult');
-  if (!tools.length) { res.innerHTML = '<p class="empty">Takım listesi girin veya NC/program seçin.</p>'; lastProgRows = []; return; }
-  let ok = 0, low = 0, zero = 0, noRec = 0;
-  const rows = tools.map(id => {
-    const qty = getQty(id), reorder = getReorder(id), sap = getSap(id);
-    let status = 'Yeterli';
-    if (isProbe(id)) {
-      ok++;
-      return { id, sap: sap || '—', qty: null, reorder: null, problem: false, probe: true, status: 'Ölçüm Probu', alts: getAlts(id), available: 999999 };
+/**
+ * Ara / Düşük stok ile aynı arama.
+ * Token → collectSearchMatches; birebir ID varsa yalnız o, yoksa SAP/kısmi tüm eşleşmeler.
+ */
+function expandProgramToken(tok) {
+  const raw = String(tok || '').trim().replace(/^T/i, '');
+  if (!raw) return [];
+  if (isProbe(raw)) {
+    return [{
+      id: raw, probe: true,
+      v: { sap: getSap(raw) || '—', qty: null, reorder: null }
+    }];
+  }
+  const n = normalizeId(raw) || raw;
+  const found = collectSearchMatches(String(raw).toLowerCase());
+
+  // 1) Birebir takım ID
+  if (found.has(n)) return [{ id: n, probe: false, v: found.get(n) }];
+  if (found.has(raw)) return [{ id: raw, probe: false, v: found.get(raw) }];
+  for (const [id, v] of found.entries()) {
+    if (normalizeId(id) === n) return [{ id: id, probe: false, v: v }];
+  }
+
+  // 2) Tam ID stokta (search Map anahtarı farklıysa)
+  let direct = DATA.stok[raw] || DATA.stok[n];
+  if (direct && !direct._reconOnly && !parseKullanmaId(raw) && !/^R/i.test(raw)) {
+    return [{ id: n, probe: false, v: direct }];
+  }
+
+  // 3) SAP / kısmi: Ara sekmesiyle aynı — tüm eşleşmeler
+  if (found.size > 0) {
+    return Array.from(found.entries()).map(([id, v]) => ({ id: id, probe: false, v: v }));
+  }
+
+  // 4) Hiç yok: Kayıt Yok satırı (Ara boş sonuç yerine tek satır)
+  return [{
+    id: n,
+    probe: false,
+    v: {
+      sap: getSap(raw) || lookupDbSap(raw) || '',
+      qty: getQty(raw),
+      reorder: getReorder(raw),
+      _dbOnly: !!(isDbOnlyTool(raw) || lookupDbSap(raw))
     }
+  }];
+}
+
+function checkProgram() {
+  const text = document.getElementById('progInput').value || '';
+  // parseTools + serbest token (SAP vb. Ara ile aynı havuz)
+  const tokens = [];
+  const seenTok = new Set();
+  String(text).split(/[\s,;]+/).forEach(p => {
+    p = p.trim().replace(/^T/i, '');
+    if (!p || seenTok.has(p)) return;
+    // En az 4 karakter sayı veya stok/DB'de geçen ifade
+    if (/^\d{4,}$/.test(p) || p.length >= 4) {
+      seenTok.add(p);
+      tokens.push(p);
+    }
+  });
+
+  const res = document.getElementById('progResult');
+  if (!tokens.length) {
+    res.innerHTML = '<p class="empty">Takım listesi girin veya NC/program seçin.</p>';
+    lastProgRows = [];
+    return;
+  }
+
+  // Token → eşleşen takımlar (Ara ile aynı), tekilleştir
+  const merged = new Map();
+  tokens.forEach(tok => {
+    expandProgramToken(tok).forEach(item => {
+      const key = item.probe ? ('probe:' + item.id) : (normalizeId(item.id) || item.id);
+      if (!merged.has(key)) merged.set(key, item);
+    });
+  });
+
+  let ok = 0, low = 0, zero = 0, noRec = 0;
+  const rows = [];
+  merged.forEach(item => {
+    const id = item.id;
+    if (item.probe) {
+      ok++;
+      rows.push({
+        id, sap: (item.v && item.v.sap) || '—', qty: null, reorder: null,
+        problem: false, probe: true, status: 'Ölçüm Probu',
+        alts: getAlts(id), available: 999999, v: item.v, dbOnly: false
+      });
+      return;
+    }
+    const v = item.v || {};
+    const qty = v.qty != null ? v.qty : getQty(id);
+    const reorder = v.reorder != null ? v.reorder : getReorder(id);
+    const sap = v.sap || getSap(id) || lookupDbSap(id) || '';
     const available = (() => { try { return getAvailableQty(id); } catch (e) { return qty == null ? 0 : qty; } })();
-    const dbOnly = isDbOnlyTool(id) || (!!(lookupDbSap(id)) && (qty == null));
+    const dbOnly = !!(v._dbOnly || isDbOnlyTool(id) || (lookupDbSap(id) && qty == null));
+    let status = 'Yeterli';
     if (dbOnly && qty == null) {
       noRec++; status = 'Kayıt Yok';
     } else if (available <= 0) {
@@ -1815,16 +1899,17 @@ function checkProgram() {
     } else {
       ok++; status = 'Yeterli';
     }
-    return {
-      id, sap: sap || lookupDbSap(id) || '', qty, reorder, status, probe: false, available,
+    rows.push({
+      id, sap, qty, reorder, status, probe: false, available,
       problem: available <= 0 || (reorder != null && available < reorder),
-      alts: getAlts(id), dbOnly: !!dbOnly
-    };
+      alts: getAlts(id), dbOnly: !!dbOnly, v
+    });
   });
+
   lastProgRows = rows;
   res.innerHTML = `
     <div class="summary-grid">
-      <div class="summary-card"><div class="num">${tools.length}</div><div class="label">Takım</div></div>
+      <div class="summary-card"><div class="num">${rows.length}</div><div class="label">Takım</div></div>
       <div class="summary-card"><div class="num" style="color:var(--success)">${ok}</div><div class="label">Yeterli</div></div>
       <div class="summary-card"><div class="num" style="color:var(--warning)">${low}</div><div class="label">Düşük</div></div>
       <div class="summary-card"><div class="num" style="color:var(--danger)">${zero}</div><div class="label">Stok 0</div></div>
@@ -1834,15 +1919,19 @@ function checkProgram() {
       <thead><tr><th>Takım</th><th>SAP</th><th>Stok</th><th>Sipariş Noktası</th><th>Durum</th><th>Alternatifler</th></tr></thead>
       <tbody>
         ${rows.map(r => {
-          const pulse = !r.probe && rowNeedsPulse(r.id, r.qty);
-          return `<tr class="${pulse ? 'row-pulse' : ''}" style="${r.problem && !pulse ? 'background:rgba(239,68,68,0.06)' : ''}" title="${pulse ? 'Stok yok veya kayıt yok' : ''}">
-          <td data-label="Takım">${renderToolIdCell(r.id)}</td>
-          <td data-label="SAP">${renderSapCell(r.id, r.sap)}</td>
-          <td data-label="Stok">${renderStockCell(r.id, r.qty, r.reorder)}</td>
-          <td data-label="Sipariş Nkt.">${r.reorder == null ? '—' : r.reorder}</td>
-          <td data-label="Durum">${renderStatusCell(r.id, r.qty, r.reorder)}</td>
-          <td data-label="Alternatif">${renderAlts(r.id)}</td>
-        </tr>`;
+          if (r.probe) {
+            return `<tr>
+              <td data-label="Takım">${renderToolIdCell(r.id)}</td>
+              <td data-label="SAP">${r.sap || '—'}</td>
+              <td data-label="Stok">—</td>
+              <td data-label="Sipariş Nkt.">—</td>
+              <td data-label="Durum"><span class="badge badge-muted">Ölçüm Probu</span></td>
+              <td data-label="Alternatif">—</td>
+            </tr>`;
+          }
+          return rowHtmlFromMatch(r.id, r.v || {
+            sap: r.sap, qty: r.qty, reorder: r.reorder, _dbOnly: r.dbOnly
+          });
         }).join('')}
       </tbody>
     </table></div>`;
